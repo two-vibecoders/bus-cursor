@@ -1,5 +1,7 @@
 /**
- * Список моделей Cursor для формы агента: AiService/AvailableModels (тот же JWT, что у лимитов).
+ * Список моделей Cursor для формы агента.
+ * 1) Dashboard AiService/AvailableModels (JWT IDE или CLI).
+ * 2) Fallback: `agent --list-models` после agent login (CLI 2026) - работает без открытого JWT IDE.
  * Кэш: ~/.cursor/bus-cursor/cache/cursor-models.json.
  */
 
@@ -54,12 +56,60 @@ function fromResponse(body) {
     seen.add(id);
     out.push({ id, label: labelOf(m) });
   }
+  return sortModels(out);
+}
+
+/**
+ * Вывод `agent --list-models` / `agent models`:
+ *   auto - Auto (current, default)
+ *   gpt-5.3-codex - Codex 5.3
+ */
+function fromCliList(text) {
+  const out = [];
+  const seen = new Set();
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = /^\s*([A-Za-z0-9][A-Za-z0-9._[\]=,+-]*)\s+-\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    let id = m[1].trim();
+    const label = m[2].replace(/\s*\(current,?\s*default\)\s*$/i, '').trim() || id;
+    if (id === 'auto') id = 'default'; // в форме Bus Cursor «Auto» = пусто/default, как раньше из API
+    if (seen.has(id)) continue;
+    // CLI уже отдаёт доступные аккаунту slug - не режем effort/fast, в отличие от API-фильтра defaultOn
+    seen.add(id);
+    out.push({ id, label });
+  }
+  return sortModels(out);
+}
+
+function sortModels(out) {
   out.sort((a, b) => {
     if (a.id === 'default') return -1;
     if (b.id === 'default') return 1;
     return a.label.localeCompare(b.label, 'en');
   });
   return out;
+}
+
+/** → [{ id, label }] из CLI или []. */
+function listViaCli() {
+  try {
+    const cursor = require('../cursor.js');
+    const cmd = cursor.resolveCommand();
+    if (!cmd) return [];
+    const { spawnSync } = require('child_process');
+    const shellQuote = (c) => (c === 'agent' || c === 'cursor-agent' ? c : `"${String(c).replace(/"/g, '')}"`);
+    const r = spawnSync(`${shellQuote(cmd)} --list-models`, {
+      shell: true,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20000,
+      env: { ...process.env },
+    });
+    if (r.status !== 0) return [];
+    return fromCliList(`${r.stdout || ''}\n${r.stderr || ''}`);
+  } catch {
+    return [];
+  }
 }
 
 function save(models) {
@@ -124,18 +174,24 @@ async function refresh(opts = {}) {
 
   refreshing = (async () => {
     const token = readAccessToken();
-    if (!token) return readModels();
-    try {
-      const body = await postJson(MODELS_URL, {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-      }, '{}');
-      const models = fromResponse(body);
-      if (models.length) save(models);
-    } catch {
-      // офлайн / токен протух - остаётся кэш
+    if (token) {
+      try {
+        const body = await postJson(MODELS_URL, {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+        }, '{}');
+        const models = fromResponse(body);
+        if (models.length) {
+          save(models);
+          return readModels();
+        }
+      } catch {
+        // офлайн / токен протух - пробуем CLI
+      }
     }
+    const viaCli = listViaCli();
+    if (viaCli.length) save(viaCli);
     return readModels();
   })();
 
@@ -150,6 +206,8 @@ module.exports = {
   SNAPSHOT,
   REFRESH_MS,
   fromResponse,
+  fromCliList,
+  listViaCli,
   readModels,
   refresh,
 };

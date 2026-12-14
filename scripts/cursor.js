@@ -1,14 +1,14 @@
 /**
  * Cursor как движок фонового агента шины: `agent -p --force --output-format stream-json` в каталоге агента.
- * Форматы - по докам cursor.com/docs/cli/reference/output-format и /docs/hooks (Context7, сверено 26.09.2026); живьём не проверено -
- * Cursor на машине разработки не стоял. Отличия от claude, которые Bus Cursor обходит:
+ * Флаги и поток - Cursor CLI 2026 (modes ask/plan, --stream-partial-output, usage в result; сверено Dec 2026).
+ * Отличия от claude, которые Bus Cursor обходит:
  *   - нет --agent: роль и задание едут файлом в каталоге агента, в аргумент - короткое «прочитай файл» (кавычки и лимит командной строки Windows);
- *   - нет входа stream-json: вброса посреди хода (btw) нет, сообщение ждёт следующего круга в inbox;
- *   - в потоке нет usage, стоимости и лимитов аккаунта: расход - оценка по промпту + тексту/тулам хода (≈4 символа на токен), не по JSON stream;
+ *   - вброса посреди headless-хода нет (`/btw` есть только в интерактивном CLI) - сообщение ждёт следующего круга в inbox;
+ *   - usage в result (inputTokens/…) с CLI ~2026; если поля нет - оценка по промпту + тексту/тулам (≈4 символа на токен);
  *   - модель для биллинга: явный --model id → пул API; Auto в форме → --model auto (пул Auto), как в IDE.
- *     Без --model CLI подставляет дефолт аккаунта (часто Opus) и списывает API - поэтому auto передаём явно.
+ *     Без --model CLI НЕ равен Auto: подставляет дефолт аккаунта и списывает API - поэтому auto передаём явно.
  *     Имя из потока при Auto - кого Router выбрал; в расход пишем Auto, routed - в подсказку;
- *   - сессии на диске официально не описаны: --resume пробуем по id из system/init, не проверяя файл.
+ *   - --resume по id из system/init (сессии на диске официально не описаны заранее).
  * Возвращает то же, что wake.runClaude: { ok, ms, tokens, context, window, usage, cost, reason, report, sessionId, model }.
  */
 
@@ -19,9 +19,11 @@ const { killTree, writeAtomic } = require('./fsx.js');
 
 const CURSOR_CMD = process.env.BUS_CURSOR_CMD || ''; // подменяют тесты; пусто - agent или cursor-agent из PATH (command())
 // --trust: без него headless отказывает в каталоге, которому Cursor ещё не доверял (проект, ни разу не открытый в IDE, домашняя папка);
-// --approve-mcps - MCP в фоне без вопроса, как bypassPermissions у claude. readonly (служебные задачи UI) - --mode ask без --force: править нечего
-const ARGS = ['-p', '--force', '--trust', '--approve-mcps', '--output-format', 'stream-json'];
-const READONLY_ARGS = ['-p', '--trust', '--mode', 'ask', '--output-format', 'stream-json'];
+// --approve-mcps - MCP в фоне без вопроса, как bypassPermissions у claude.
+// --stream-partial-output - thinking/delta и куски текста по мере хода (CLI 2026).
+// readonly (служебные задачи UI) - --mode ask без --force: править нечего (--mode plan тоже read-only, но ask ближе к «ответь/сжми»)
+const ARGS = ['-p', '--force', '--trust', '--approve-mcps', '--output-format', 'stream-json', '--stream-partial-output'];
+const READONLY_ARGS = ['-p', '--trust', '--mode', 'ask', '--output-format', 'stream-json', '--stream-partial-output'];
 const PROMPT_TTL_MS = 3 * 60 * 60 * 1000; // дольше запуск не живёт (таймаут до 120 мин) - старше этого файл промпта остался от снятого stop-ом
 const FIRST_EVENT_MS = Number(process.env.BUS_WAKE_FIRST_EVENT_MS) || 60 * 1000;
 const EXIT_WAIT_MS = 15 * 1000;
@@ -156,7 +158,24 @@ function run({ cwd, agent = null, role = '', model = null, prompt: text, timeout
     const timers = [setTimeout(kill('timeout'), timeoutMs)];
     const firstEvent = setTimeout(kill('silent'), FIRST_EVENT_MS);
     const estimate = () => Math.round((promptBytes + contentChars) / CHARS_PER_TOKEN);
-    const usage = () => ({ tokens: estimate(), input: 0, cacheWrite: 0, cacheRead: 0, output: 0, estimated: true });
+    /** Сырой usage из result CLI (camelCase) → формат wake; нет полей - оценка. */
+    const usageOf = (raw) => {
+      if (!raw || typeof raw !== 'object') {
+        return { tokens: estimate(), input: 0, cacheWrite: 0, cacheRead: 0, output: 0, estimated: true };
+      }
+      const input = Number(raw.inputTokens ?? raw.input_tokens) || 0;
+      const output = Number(raw.outputTokens ?? raw.output_tokens) || 0;
+      const cacheWrite = Number(raw.cacheWriteTokens ?? raw.cache_creation_input_tokens) || 0;
+      const cacheRead = Number(raw.cacheReadTokens ?? raw.cache_read_input_tokens) || 0;
+      const reasoning = Number(raw.reasoningTokens ?? raw.reasoning_tokens) || 0;
+      if (!input && !output && !cacheWrite && !cacheRead && !reasoning) {
+        return { tokens: estimate(), input: 0, cacheWrite: 0, cacheRead: 0, output: 0, estimated: true };
+      }
+      // Как у claude: «вес» подъёма = input + cacheWrite + output; reasoning учитываем в output-части веса
+      const tokens = input + cacheWrite + output + reasoning;
+      return { tokens, input, cacheWrite, cacheRead, output: output + reasoning, estimated: false };
+    };
+    const usage = () => usageOf(null);
     const report = (force = false) => {
       if (!onContext || (!force && Date.now() - reported < USAGE_EVERY_MS)) return;
       reported = Date.now();
@@ -256,13 +275,15 @@ function run({ cwd, agent = null, role = '', model = null, prompt: text, timeout
         ? `таймаут ${Math.round(timeoutMs / 1000)} с`
         : silent
           ? `Cursor молчит ${Math.round(FIRST_EVENT_MS / 1000)} с - не залогинен (agent login) или сменился формат потока`
-          : /Authentication required|CURSOR_API_KEY|not logged in|unauthorized/i.test(detail)
+          : /Authentication required|CURSOR_API_KEY|GROK_BUILD_API_KEY|not logged in|unauthorized/i.test(detail)
             ? `Cursor CLI не залогинен. В PowerShell: agent login   затем перезапусти Bus Cursor.`
             : missingFromOutput(detail, code)
               ? missingHint()
               : `Cursor вернул ошибку (код ${code}): ${raw || 'пустой ответ'}`;
+      const spent = usageOf(result.usage);
+      const context = spent.estimated ? 0 : spent.input + spent.cacheWrite + spent.cacheRead;
       finish({
-        ok, ms: Date.now() - started, tokens: estimate(), context: 0, window: 0, usage: usage(), cost: 0,
+        ok, ms: Date.now() - started, tokens: spent.tokens, context, window: 0, usage: spent, cost: 0,
         reason: ok ? '' : why, report: text, sessionId, model: billingModel,
         ...(routedModel && routedModel !== billingModel ? { routed: routedModel } : {}),
       });
@@ -325,7 +346,7 @@ const missingHint = () => (process.platform === 'win32'
 function missingFromOutput(stderr, code) {
   const text = String(stderr || '');
   // Не путать с «Authentication required… run agent login» - там тоже слово agent
-  if (/Authentication required|CURSOR_API_KEY|agent login|not logged in|unauthorized/i.test(text)) return false;
+  if (/Authentication required|CURSOR_API_KEY|GROK_BUILD_API_KEY|agent login|not logged in|unauthorized/i.test(text)) return false;
   if (/not recognized|is not recognized|command not found|не является|ENOENT/i.test(text)) return true;
   // Windows OEM: «не является внутренней…» часто приходит кракозябрами; код 1 и мгновенный выход с «agent» в тексте
   if (process.platform === 'win32' && code === 1 && /agent/i.test(text) && text.length < 500) return true;

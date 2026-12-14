@@ -5295,7 +5295,7 @@ function renderFrom() {
   const btwTip = !showBtw ? ''
     : !btwReady ? tr('Галочка станет активной, когда агент работает в фоне. Обычное сообщение дождётся конца его работы; «Перебить агента» - не ждать.')
     : to.runtime === 'cursor'
-      ? tr('Агент на Cursor сейчас работает. «Перебить агента» кладёт сообщение в inbox - он заберёт его после текущего хода (вброса посреди хода у Cursor CLI нет).')
+      ? tr('Агент на Cursor сейчас работает. «Перебить агента» кладёт сообщение в inbox - он заберёт его после текущего хода (вброса посреди headless-хода у Cursor CLI нет; /btw - только в интерактивном терминале).')
       : tr('Агент сейчас работает. Обычное сообщение дождётся конца его работы; «Перебить агента» дойдёт посреди хода, между вызовами инструментов');
   const btwInfo = $('btwWrap').querySelector('.compose-opt-info');
   if (btwInfo && btwTip) {
@@ -6293,10 +6293,10 @@ function renderLimits(snapshot = rateSnapshot) {
     ),
     ...view.windows.map((w) => {
       const row = el('div', { className: `limits-row${w.reset ? ' reset' : ''}${w.key === sum.key ? ' main' : ''}`, title: tr('Показывать в шапке: {label}', { label: w.label }) },
-        el('span', { className: 'label' }, w.label),
-        meter(w.reset ? 0 : w.pct, w.reset ? 'low' : w.level),
-        el('span', { className: 'pct' }, w.reset ? tr('сброшен') : `${w.pct}%`),
-        el('span', { className: 'meta' }, limitsMeta(w) || '\u00a0'),
+      el('span', { className: 'label' }, w.label),
+      meter(w.reset ? 0 : w.pct, w.reset ? 'low' : w.level),
+      el('span', { className: 'pct' }, w.reset ? tr('сброшен') : `${w.pct}%`),
+      el('span', { className: 'meta' }, limitsMeta(w) || '\u00a0'),
       );
       row.addEventListener('click', () => setLimitsMain(w.key));
       return row;

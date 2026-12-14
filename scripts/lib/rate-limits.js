@@ -261,8 +261,8 @@ async function refreshDetailed(opts = {}) {
   if (refreshing) return refreshing;
 
   refreshing = (async () => {
-    const envKey = String(process.env.CURSOR_API_KEY || '').trim();
-    // CURSOR_API_KEY - запасной путь (Dashboard → API Keys), не обязателен после agent login
+    // CURSOR_API_KEY / GROK_BUILD_API_KEY - запасной путь (Dashboard → API Keys), не обязателен после agent login
+    const envKey = String(process.env.CURSOR_API_KEY || process.env.GROK_BUILD_API_KEY || '').trim();
     const token = readAccessToken() || envKey || null;
     if (!token) {
       return { snapshot: readSnapshot(), refreshed: false, reason: NO_TOKEN_REASON() };
