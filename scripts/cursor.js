@@ -60,15 +60,28 @@ function toolLine(call, cwd) {
   return `${name} ${arg}`;
 }
 
-/** Событие потока → строки живого хода [{ at, kind, text }], как wake.liveEntries у claude. */
+/**
+ * Событие потока → строки живого хода [{ at, kind, text }].
+ * Текст assistant сюда не кладём: при --stream-partial-output он приходит по слогам/буквам -
+ * его копит и склеивает run() (иначе в UI «Ф о р м и р у ю»).
+ */
 function liveEntries(e, cwd) {
   if (!e || typeof e !== 'object') return [];
   const at = Date.now();
-  if (e.type === 'assistant' && Array.isArray(e.message && e.message.content)) {
-    return e.message.content.filter((b) => b && b.type === 'text' && String(b.text || '').trim()).map((b) => ({ at, kind: 'text', text: oneLine(b.text, LIVE_TEXT) }));
+  if (e.type === 'tool_call' && e.subtype === 'started' && e.tool_call) {
+    return [{ at, kind: 'tool', text: oneLine(toolLine(e.tool_call, cwd), LIVE_TEXT) }];
   }
-  if (e.type === 'tool_call' && e.subtype === 'started' && e.tool_call) return [{ at, kind: 'tool', text: oneLine(toolLine(e.tool_call, cwd), LIVE_TEXT) }];
   return [];
+}
+
+/** Пора ли сбросить накопленный кусок текста в живой ход (не по буквам). */
+function shouldFlushSpeech(pending, force) {
+  if (force) return Boolean(String(pending || '').trim());
+  const text = String(pending || '');
+  if (text.length >= LIVE_TEXT - 20) return true;
+  if (text.length >= 72 && /[.!?…:;]\s*$/.test(text)) return true;
+  if (text.length >= 96 && /\s/.test(text)) return true;
+  return false;
 }
 
 const textOf = (e) => (e.message.content || []).filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('');
@@ -143,10 +156,26 @@ function run({ cwd, agent = null, role = '', model = null, prompt: text, timeout
     let routedModel = ''; // кого Router взял при Auto - только для подсказки, биллинг = billingModel
     let reported = 0;
     let thought = ''; // thinking/delta приходит по кусочку - строка уходит в живой ход на completed или по длине
+    let spoken = ''; // текст assistant при stream-partial - копим, не пишем по слогам
+    let spokenShown = 0; // сколько символов spoken уже ушло в live
     const flushThought = () => {
       const text = oneLine(thought, LIVE_TEXT);
       thought = '';
       if (text && onLive) onLive({ at: Date.now(), kind: 'think', text });
+    };
+    const flushSpoken = (force = false) => {
+      const pending = spoken.slice(spokenShown);
+      if (!shouldFlushSpeech(pending, force)) return;
+      let chunk = pending;
+      if (chunk.length > LIVE_TEXT) {
+        const cut = chunk.lastIndexOf(' ', LIVE_TEXT);
+        chunk = chunk.slice(0, cut > 48 ? cut : LIVE_TEXT);
+      }
+      spokenShown += chunk.length;
+      // не отставать от пробелов/переносов, которые «съели» oneLine
+      while (spokenShown < spoken.length && /\s/.test(spoken[spokenShown])) spokenShown += 1;
+      const text = oneLine(chunk, LIVE_TEXT);
+      if (text && onLive) onLive({ at: Date.now(), kind: 'text', text });
     };
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -196,24 +225,32 @@ function run({ cwd, agent = null, role = '', model = null, prompt: text, timeout
       if (e.type === 'assistant' && e.message) {
         noteRouted(e.message.model);
         const body = textOf(e);
-        if (body) contentChars += body.length;
+        if (body) {
+          contentChars += body.length;
+          spoken += body;
+          lastText = spoken.trim();
+          flushSpoken(false);
+        }
         if (Array.isArray(e.message.content)) {
           for (const b of e.message.content) {
             if (b && b.type === 'tool_use') contentChars += Buffer.byteLength(JSON.stringify(b.input || {}), 'utf8');
           }
         }
+        report();
+        return; // текст уже в spoken - не через liveEntries (иначе слоги по строкам)
       }
       if (e.type === 'tool_call' && e.tool_call) contentChars += Buffer.byteLength(JSON.stringify(e.tool_call), 'utf8');
       if (e.type === 'thinking') {
+        flushSpoken(true);
         if (e.subtype === 'delta' && typeof e.text === 'string') {
           thought += e.text;
           if (thought.length >= LIVE_TEXT - 20) flushThought();
         } else if (e.subtype === 'completed') flushThought();
         return;
       }
+      flushSpoken(true);
       if (thought) flushThought();
       if (onLive) for (const entry of liveEntries(e, cwd)) onLive(entry);
-      if (e.type === 'assistant' && e.message && textOf(e).trim()) lastText = textOf(e).trim();
       report();
       if (e.type !== 'result') return;
       noteRouted(e.model);
@@ -266,8 +303,10 @@ function run({ cwd, agent = null, role = '', model = null, prompt: text, timeout
       }
       const result = final || {};
       noteRouted(result.model);
-      // result.result у Cursor - склейка всех реплик хода; отчёт - последняя реплика, как у claude
-      const text = lastText || (typeof result.result === 'string' ? result.result.trim().slice(-2000) : '');
+      flushSpoken(true);
+      if (thought) flushThought();
+      // result.result у Cursor - склейка всех реплик хода; при stream-partial lastText = накопленный spoken
+      const text = (spoken.trim() || lastText || (typeof result.result === 'string' ? result.result.trim() : '')).slice(-2000);
       const ok = !timedOut && !silent && Boolean(final) && !result.is_error;
       const raw = (stderr || (result.is_error ? text : '') || tail).trim().slice(-200);
       const detail = stderr || raw;
@@ -489,7 +528,7 @@ function ensureRule(root, exclude = null) {
 }
 
 module.exports = {
-  run, liveEntries, toolLine, promptFile, installed, available, command, resolveCommand, knownBins,
+  run, liveEntries, toolLine, promptFile, shouldFlushSpeech, installed, available, command, resolveCommand, knownBins,
   missingHint, missingFromOutput, isAuthFailure, authStatus, startLogin,
   CURSOR_HOME, HOOKS_FILE, present, ensureHooks, ensureRule,
 };
